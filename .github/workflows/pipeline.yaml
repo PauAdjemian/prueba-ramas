@@ -1,0 +1,62 @@
+name: pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Calcular la version
+        run: echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Construir la imagen
+        run: docker build -t miapp:$TAG .
+
+      - name: Crear cluster Kind
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: prueba
+
+      - name: Cargar la imagen en Kind
+        run: kind load docker-image miapp:$TAG --name prueba
+
+      - name: Desplegar
+        run: |
+          sed -i "s|IMAGEN|miapp:$TAG|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/miapp --timeout=120s
+
+      - name: Probar la pagina
+        run: |
+          kubectl port-forward service/miapp 8080:80 &
+          sleep 5
+          curl --fail --retry 5 --retry-delay 2 http://localhost:8080 | grep "Hola"
+
+      - name: Diagnostico si fallo
+        if: failure()
+        run: |
+          kubectl get pods
+          kubectl describe pods
+          kubectl logs deployment/miapp --tail=50 || true
+
+      - name: Login en Docker Hub
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Subir la imagen
+        if: github.event_name == 'push'
+        run: |
+          IMG=${{ secrets.DOCKERHUB_USER }}/miapp
+          docker tag miapp:$TAG $IMG:$TAG
+          docker tag miapp:$TAG $IMG:latest
+          docker push $IMG:$TAG
+          docker push $IMG:latest
